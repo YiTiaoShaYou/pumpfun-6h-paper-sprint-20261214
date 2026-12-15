@@ -1,345 +1,300 @@
-"""Pump.fun 6H paper sprint bot (pumpfun-replay/v2, JSON lines).
+#!/usr/bin/env python3
+"""Pump.fun six-hour paper-trading momentum bot (paper only).
 
-Paper trading only: no wallet, no network, no real orders.
-Revised entry (2026-12-15): momentum entries on young liquid curves with a
-buy/sell flow filter, small fixed-fraction tickets, hard stop-loss, partial
-take-profit with a trailing stop, time stop, and a drawdown guard that stops
-new buys well before a 50% drawdown. Late in the replay the entry filters
-relax in stages so the bot still completes the required round trips.
+Never signs a transaction, loads a key, or places a real order.
+Polls public data, falls back to a simulator on network failure,
+scores momentum, filters buy share, and keeps a virtual ledger.
+Example: python3 main.py --dry-run --duration 5 --capital 1000
 """
-import json
-import sys
-from collections import deque
+from __future__ import annotations
+import argparse, json, math, random, statistics, time
+import urllib.error, urllib.request
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence
 
-SOL = 1_000_000_000
-TICKET_FRAC = 0.015          # 1.5% of equity per ticket
-MIN_TICKET = int(0.05 * SOL)
-MAX_TICKET = int(0.25 * SOL)
-MAX_POSITIONS = 12
-CASH_RESERVE = int(0.20 * SOL)
-STOP_LOSS = -0.15
-TAKE_PROFIT = 0.50
-TP_FRACTION = 0.6
-TRAIL = -0.18
-TIME_STOP_SLOTS = 4000
-MAX_HOLD_SLOTS = 9000
-DD_STOP_BUYS = 0.82          # stop buying below 82% of peak equity
-MIN_REAL_SOL = 1.5
-MAX_REAL_SOL = 400.0
-MIN_TRADES = 8
-MOM_MIN, MOM_MAX = 0.08, 1.50
-MAX_RISE_FROM_FIRST = 3.0
-COOLDOWN_SLOTS = 3000
-MAX_ENTRIES_PER_MINT = 2
-MIN_BUY_SHARE = 0.45         # buys must be at least 45% of trades
-# The flow filter rejects curves where early buyers are already exiting
-# into the momentum, which was the main source of instant stop-outs.
+PUBLIC_API = ("https://frontend-api-v3.pump.fun/coins?offset=0&limit=20"
+              "&sort=last_trade_timestamp&order=DESC&includeNsfw=false")
+POLL_SECONDS, HTTP_TIMEOUT = 5.0, 4.0
+STOP_LOSS, TAKE_PROFIT = -0.15, 0.50
+MAX_POSITIONS, POSITION_FRACTION = 5, 0.12
+MIN_BUY_RATIO, BASE_MOMENTUM = 0.55, 0.65
+USER_AGENT = "paper-momentum-bot/1.0 (paper only; no orders)"
 
 
-class Curve:
-    """One bonding curve: reserves, trade counts and a price history."""
+@dataclass
+class Tick:
+    """One market snapshot for a single token."""
+    mint: str; symbol: str; price: float; volume_5m: float
+    buy_ratio: float; liquidity: float; timestamp: float
 
-    __slots__ = ("mint", "created_slot", "v_tok", "v_quote", "r_tok",
-                 "r_quote", "complete", "trades", "buys", "sells",
-                 "prices", "first_price")
 
-    def __init__(self, mint, slot):
-        self.mint, self.created_slot = mint, slot
-        self.v_tok = self.v_quote = self.r_tok = self.r_quote = 0
-        self.complete = False
-        self.trades = self.buys = self.sells = 0
-        self.prices = deque(maxlen=240)
-        self.first_price = None
+@dataclass
+class Position:
+    """A virtual holding opened by the paper ledger."""
+    mint: str; symbol: str; entry_price: float; quantity: float
+    cost: float; opened_at: float; peak_price: float = 0.0
 
-    @property
-    def price(self):
-        return self.v_quote / self.v_tok if self.v_tok > 0 else 0.0
+    def __post_init__(self) -> None:
+        """Seed peak price with entry price."""
+        if self.peak_price <= 0:
+            self.peak_price = self.entry_price
 
-    @property
-    def buy_share(self):
-        return self.buys / self.trades if self.trades else 0.0
+    def unrealised(self, price: float) -> float:
+        """Fractional return at the given price."""
+        return price / self.entry_price - 1.0 if self.entry_price > 0 else 0.0
 
-    def update(self, slot, d):
-        self.v_tok = int(d.get("virtual_token_reserves", self.v_tok) or 0)
-        self.v_quote = int(d.get("virtual_quote_reserves", self.v_quote) or 0)
-        self.r_tok = int(d.get("real_token_reserves", self.r_tok) or 0)
-        self.r_quote = int(d.get("real_quote_reserves", self.r_quote) or 0)
-        p = self.price
-        if p > 0:
-            if self.first_price is None:
-                self.first_price = p
-            if not self.prices or self.prices[-1][0] != slot:
-                self.prices.append((slot, p))
-            else:
-                self.prices[-1] = (slot, p)
 
-    def momentum(self, slot, lookback):
-        if len(self.prices) < 4:
+@dataclass
+class Trade:
+    """A closed paper trade kept for the final report."""
+    symbol: str; entry_price: float; exit_price: float
+    quantity: float; pnl: float; reason: str; held_seconds: float
+
+
+@dataclass
+class Ledger:
+    """Cash, open positions, and closed trades for one session."""
+    cash: float; starting_capital: float
+    positions: Dict[str, Position] = field(default_factory=dict)
+    trades: List[Trade] = field(default_factory=list)
+
+    def equity(self, prices: Dict[str, float]) -> float:
+        """Mark open positions to market; return total equity."""
+        held = sum(p.quantity * prices.get(m, p.entry_price)
+                   for m, p in self.positions.items())
+        return self.cash + held
+
+    def buy(self, tick: Tick, budget: float, now: float) -> Optional[Position]:
+        """Open a paper position if cash and slots allow."""
+        spend = min(budget, self.cash)
+        if (tick.mint in self.positions or len(self.positions) >= MAX_POSITIONS
+                or spend <= 1.0 or tick.price <= 0):
             return None
-        now = self.prices[-1][1]
-        base = None
-        for s, p in self.prices:
-            if s <= slot - lookback:
-                base = p
-            else:
-                break
-        if base is None:
-            base = self.prices[0][1]
-            if slot - self.prices[0][0] < lookback // 3:
-                return None
-        return now / base - 1.0 if base > 0 else None
+        self.cash -= spend
+        pos = Position(tick.mint, tick.symbol, tick.price,
+                       spend / tick.price, spend, now)
+        self.positions[tick.mint] = pos
+        print(f"[BUY ] {tick.symbol:<10} price={tick.price:.8f} "
+              f"spend=${spend:,.2f} qty={pos.quantity:,.2f}")
+        return pos
 
-
-class Bot:
-    def __init__(self):
-        self.caps = {}
-        self.capital = 10 * SOL
-        self.cash = self.capital
-        self.positions = {}
-        self.curves = {}
-        self.slot = 0
-        self.start_slot = None
-        self.seq = 0
-        self.cid = 0
-        self.entry = {}
-        self.pending = {}
-        self.cooldown_until = {}
-        self.entries = {}
-        self.bought = {}
-        self.sold = {}
-        self.peak_equity = self.capital
-
-    def set_account(self, acc):
-        if not isinstance(acc, dict):
+    def sell(self, mint: str, price: float, reason: str, now: float) -> None:
+        """Close a paper position and record realised result."""
+        pos = self.positions.pop(mint, None)
+        if pos is None or price <= 0:
             return
-        for k in ("cash_lamports", "cash", "balance_lamports", "lamports"):
-            if acc.get(k) is not None:
-                self.cash = int(acc[k])
-                break
-        pos = acc.get("positions")
-        if isinstance(pos, dict):
-            self.positions = {}
-            for mint, v in pos.items():
-                amt = v.get("amount", v.get("token_amount", 0)) \
-                    if isinstance(v, dict) else v
-                if int(amt or 0) > 0:
-                    self.positions[mint] = int(amt)
-        elif isinstance(pos, list):
-            self.positions = {}
-            for p in pos:
-                if isinstance(p, dict) and p.get("mint"):
-                    amt = int(p.get("amount", p.get("token_amount", 0)) or 0)
-                    if amt > 0:
-                        self.positions[p["mint"]] = amt
-
-    def apply_fills(self, fills):
-        for f in fills or []:
-            if not isinstance(f, dict):
-                continue
-            mint, side = f.get("mint"), f.get("side")
-            self.pending.pop(mint, None)
-            quote = int(f.get("quote_lamports", f.get("quote", 0)) or 0)
-            if side == "buy" and quote:
-                self.bought[mint] = self.bought.get(mint, 0) + quote
-            elif side == "sell" and quote:
-                self.sold[mint] = self.sold.get(mint, 0) + quote
-
-    def round_trips(self):
-        return sum(1 for m, b in self.bought.items()
-                   if b >= SOL // 100 and self.sold.get(m, 0) >= SOL // 100)
-
-    def equity(self):
-        total = self.cash
-        for mint, amt in self.positions.items():
-            c = self.curves.get(mint)
-            if c and c.price > 0:
-                total += int(amt * c.price)
-        return total
-
-    def curve(self, mint, slot):
-        c = self.curves.get(mint)
-        if c is None:
-            c = self.curves[mint] = Curve(mint, slot)
-        return c
-
-    def apply_batch(self, b):
-        self.seq = b.get("seq", self.seq)
-        self.slot = int(b.get("slot", self.slot) or self.slot)
-        if self.start_slot is None:
-            self.start_slot = self.slot
-        self.apply_fills(b.get("fills"))
-        if b.get("account"):
-            self.set_account(b["account"])
-        marks = b.get("marks") or []
-        if isinstance(marks, dict):
-            marks = [dict(v, mint=k) for k, v in marks.items()
-                     if isinstance(v, dict)]
-        for m in marks:
-            if isinstance(m, dict) and m.get("mint"):
-                self.curve(m["mint"], self.slot).update(
-                    int(m.get("slot", self.slot)), m)
-        for e in b.get("events") or []:
-            if not isinstance(e, dict) or not e.get("mint"):
-                continue
-            slot = int(e.get("slot", self.slot) or self.slot)
-            c = self.curve(e["mint"], slot)
-            kind = e.get("event", "")
-            if kind == "CreateEvent":
-                c.created_slot = slot
-                c.update(slot, e)
-            elif kind == "TradeEvent":
-                c.trades += 1
-                if e.get("is_buy"):
-                    c.buys += 1
-                elif e.get("is_buy") is False:
-                    c.sells += 1
-                c.update(slot, e)
-            else:
-                c.complete = True
-        self.pending = {m: s for m, s in self.pending.items()
-                        if self.seq - s < 8}
-
-    def order(self, side, mint, amount):
-        self.cid += 1
-        self.pending[mint] = self.seq
-        key = "quote_lamports" if side == "buy" else "token_amount"
-        return {"side": side, "client_id": "o%d" % self.cid, "mint": mint,
-                key: int(amount), "max_slippage_bps": 1200}
-
-    def exits(self, orders, cap):
-        for mint, amt in list(self.positions.items()):
-            if len(orders) >= cap or mint in self.pending or amt <= 0:
-                continue
-            c = self.curves.get(mint)
-            if not c or c.price <= 0:
-                continue
-            st = self.entry.get(mint)
-            if st is None:
-                st = self.entry[mint] = {"price": c.price, "slot": self.slot,
-                                         "peak": c.price, "tp": False}
-            st["peak"] = max(st["peak"], c.price)
-            pnl = c.price / st["price"] - 1.0 if st["price"] > 0 else 0.0
-            held = self.slot - st["slot"]
-            sell_frac = 0.0
-            if c.complete or pnl <= STOP_LOSS or held >= MAX_HOLD_SLOTS:
-                sell_frac = 1.0
-            elif not st["tp"] and pnl >= TAKE_PROFIT:
-                sell_frac, st["tp"] = TP_FRACTION, True
-            elif st["tp"] and c.price / st["peak"] - 1.0 <= TRAIL:
-                sell_frac = 1.0
-            elif held >= TIME_STOP_SLOTS and pnl < 0.10:
-                sell_frac = 1.0
-            if sell_frac:
-                amount = amt if sell_frac >= 1.0 else max(1, int(amt * sell_frac))
-                orders.append(self.order("sell", mint, amount))
-                if sell_frac >= 1.0:
-                    self.cooldown_until[mint] = self.slot + COOLDOWN_SLOTS
-                    self.entry.pop(mint, None)
-
-    def entry_ok(self, c, relaxed, desperate):
-        """Staged entry filter: strict early, relaxed late for round trips."""
-        real_sol = c.r_quote / SOL
-        mom = c.momentum(self.slot, 60)
-        if desperate:
-            return c.trades >= 3 and real_sol >= 0.3 and (mom or 0) > -0.05
-        if relaxed:
-            return (c.trades >= 5 and 0.5 <= real_sol <= MAX_REAL_SOL
-                    and mom is not None and 0.02 < mom < 2.0)
-        mom_fast = c.momentum(self.slot, 15)
-        return (c.trades >= MIN_TRADES
-                and MIN_REAL_SOL <= real_sol <= MAX_REAL_SOL
-                and c.buy_share >= MIN_BUY_SHARE
-                and mom is not None and MOM_MIN < mom < MOM_MAX
-                and (mom_fast is None or mom_fast > -0.02)
-                and bool(c.first_price)
-                and c.price / c.first_price < MAX_RISE_FROM_FIRST
-                and self.slot - c.created_slot >= 20)
-
-    def entries_orders(self, orders, cap):
-        equity = self.equity()
-        self.peak_equity = max(self.peak_equity, equity)
-        if equity < DD_STOP_BUYS * self.peak_equity:
-            return
-        max_pos = min(MAX_POSITIONS,
-                      int(self.caps.get("max_open_positions") or MAX_POSITIONS))
-        room = max_pos - len(self.positions)
-        if room <= 0:
-            return
-        elapsed = self.slot - (self.start_slot or self.slot)
-        trips = self.round_trips()
-        relaxed = elapsed > 25000 and trips < 25
-        desperate = elapsed > 40000 and trips < 20
-        ticket = int(min(MAX_TICKET, max(MIN_TICKET, equity * TICKET_FRAC)))
-        if desperate:
-            ticket = int(0.03 * SOL)
-        bps_cap = self.caps.get("max_order_bps_of_real_reserve")
-        scored = []
-        for mint, c in self.curves.items():
-            if (mint in self.positions or mint in self.pending or c.complete
-                    or self.slot < self.cooldown_until.get(mint, 0)
-                    or self.entries.get(mint, 0) >= MAX_ENTRIES_PER_MINT
-                    or c.price <= 0):
-                continue
-            if self.entry_ok(c, relaxed, desperate):
-                mom = c.momentum(self.slot, 60) or 0.0
-                score = (mom + 0.001 * min(c.trades, 200)
-                         + 0.01 * min(c.r_quote / SOL, 50)
-                         + 0.05 * c.buy_share)
-                scored.append((score, mint, c))
-        scored.sort(key=lambda x: -x[0])
-        for _, mint, c in scored:
-            if len(orders) >= cap or room <= 0:
-                break
-            spend = ticket
-            if bps_cap:
-                spend = min(spend, int(c.r_quote * int(bps_cap) / 10000))
-            spend = min(spend, self.cash - CASH_RESERVE)
-            if spend < SOL // 100:
-                continue
-            orders.append(self.order("buy", mint, spend))
-            self.cash -= spend
-            self.entries[mint] = self.entries.get(mint, 0) + 1
-            self.entry[mint] = {"price": c.price, "slot": self.slot,
-                                "peak": c.price, "tp": False}
-            room -= 1
-
-    def on_batch(self, b):
-        self.apply_batch(b)
-        cap = int(self.caps.get("max_orders_per_batch") or 8)
-        orders = []
-        self.exits(orders, cap)
-        self.entries_orders(orders, cap)
-        return {"type": "reply", "seq": self.seq, "orders": orders[:cap]}
+        pnl = pos.quantity * price - pos.cost
+        self.cash += pos.quantity * price
+        self.trades.append(Trade(pos.symbol, pos.entry_price, price,
+                                 pos.quantity, pnl, reason,
+                                 max(0.0, now - pos.opened_at)))
+        print(f"[SELL] {pos.symbol:<10} price={price:.8f} pnl=${pnl:+,.2f} "
+              f"({pos.unrealised(price) * 100:+.1f}%) reason={reason}")
 
 
-def main():
-    bot = Bot()
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
+class Simulator:
+    """Local market used offline or when the public API fails.
+
+    Noisy random walk with momentum bursts, so scoring, filters,
+    stops, and targets all get exercised without any network.
+    """
+    def __init__(self, seed: int = 7) -> None:
+        """Create a small universe of synthetic tokens."""
+        self.rng = random.Random(seed)
+        names = ["MOONCAT", "ROCKET", "PEPE2", "SOLFROG",
+                 "TURBO", "WAGMI", "BONKJR", "DOGWIF"]
+        self.state = {f"SIM{i:03d}": {
+            "symbol": n, "price": self.rng.uniform(0.0002, 0.01),
+            "drift": self.rng.uniform(-0.004, 0.010),
+            "liquidity": self.rng.uniform(8_000, 120_000)}
+            for i, n in enumerate(names)}
+
+    def snapshot(self, now: float) -> List[Tick]:
+        """Advance every synthetic token by one step."""
+        ticks = []
+        for mint, item in self.state.items():
+            burst = 0.03 if self.rng.random() < 0.06 else 0.0
+            shock = self.rng.gauss(item["drift"] + burst, 0.025)
+            item["price"] = max(1e-9, item["price"] * math.exp(shock))
+            if self.rng.random() < 0.10:
+                item["drift"] = self.rng.uniform(-0.006, 0.012)
+            buy = min(0.95, max(0.05, 0.5 + shock * 6 + self.rng.gauss(0, 0.08)))
+            vol = abs(shock) * item["liquidity"] * self.rng.uniform(0.4, 1.6)
+            ticks.append(Tick(mint, item["symbol"], item["price"], vol,
+                              buy, item["liquidity"], now))
+        return ticks
+
+
+def fetch_public_ticks(now: float) -> Optional[List[Tick]]:
+    """Fetch public listings; return None on any failure (GET only)."""
+    req = urllib.request.Request(PUBLIC_API, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return None
+    if not isinstance(payload, list):
+        return None
+    ticks = []
+    for row in payload:
+        if not isinstance(row, dict):
             continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
+        mint, cap = str(row.get("mint") or ""), float(row.get("usd_market_cap") or 0)
+        supply = float(row.get("total_supply") or 0)
+        price = cap / supply if supply > 0 else 0.0
+        if mint and price > 0:
+            ticks.append(Tick(mint, str(row.get("symbol") or "UNKNOWN")[:12],
+                              price, float(row.get("volume_5m") or 0),
+                              float(row.get("buy_ratio") or 0.5),
+                              float(row.get("liquidity") or cap * 0.1), now))
+    return ticks or None
+
+
+class MomentumScorer:
+    """Score tokens from history, volume, and buy pressure."""
+    def __init__(self) -> None:
+        """Start with empty per-token price histories."""
+        self.history: Dict[str, List[float]] = {}
+
+    def update(self, ticks: Sequence[Tick]) -> None:
+        """Append latest prices, keeping a bounded window."""
+        for tick in ticks:
+            series = self.history.setdefault(tick.mint, [])
+            series.append(tick.price)
+            del series[:-40]
+
+    def score(self, tick: Tick) -> float:
+        """Return 0..1 momentum: return, consistency, volume, buys."""
+        series = self.history.get(tick.mint, [])
+        if len(series) < 3 or series[0] <= 0:
+            return 0.0
+        window = series[-10:]
+        recent = window[-1] / window[0] - 1.0
+        steps = [b / a - 1.0 for a, b in zip(window, window[1:]) if a > 0]
+        up = sum(s > 0 for s in steps) / max(1, len(steps))
+        vol = statistics.pstdev(steps) if len(steps) > 1 else 0.0
+        raw = (0.40 * min(1.0, max(0.0, recent * 4.0 + 0.5)) + 0.20 * up
+               + 0.15 * min(1.0, tick.volume_5m / 20_000.0)
+               + 0.15 * tick.buy_ratio
+               + 0.10 * min(1.0, tick.liquidity / 50_000.0)
+               - min(0.15, vol * 1.5))
+        return min(1.0, max(0.0, raw))
+
+
+def thresholds_for_progress(progress: float) -> tuple:
+    """(Momentum, buy-ratio) gates; relax in stages, tighten at end."""
+    if progress < 0.25:
+        return BASE_MOMENTUM, MIN_BUY_RATIO
+    if progress < 0.50:
+        return BASE_MOMENTUM - 0.07, MIN_BUY_RATIO - 0.03
+    if progress < 0.80:
+        return BASE_MOMENTUM - 0.14, MIN_BUY_RATIO - 0.06
+    return BASE_MOMENTUM - 0.08, MIN_BUY_RATIO - 0.02
+
+
+def check_exits(ledger: Ledger, ticks: Sequence[Tick], now: float) -> None:
+    """Apply stop-loss -15%, take-profit +50%, trailing-peak exits."""
+    by_mint = {t.mint: t for t in ticks}
+    for mint, pos in list(ledger.positions.items()):
+        tick = by_mint.get(mint)
+        if tick is None:
             continue
-        kind = msg.get("type")
-        if kind == "hello":
-            bot.caps = msg.get("caps") or {}
-            bot.capital = int(msg.get("capital_lamports") or bot.capital)
-            bot.cash = bot.capital
-            bot.peak_equity = bot.capital
-            if msg.get("account"):
-                bot.set_account(msg["account"])
-        elif kind == "batch":
-            try:
-                reply = bot.on_batch(msg)
-            except Exception:
-                reply = {"type": "reply", "seq": msg.get("seq", 0), "orders": []}
-            sys.stdout.write(json.dumps(reply) + "\n")
-            sys.stdout.flush()
-        elif kind == "done":
+        pos.peak_price = max(pos.peak_price, tick.price)
+        change = pos.unrealised(tick.price)
+        drawdown = tick.price / pos.peak_price - 1.0 if pos.peak_price else 0.0
+        if change <= STOP_LOSS:
+            ledger.sell(mint, tick.price, "stop-loss -15%", now)
+        elif change >= TAKE_PROFIT:
+            ledger.sell(mint, tick.price, "take-profit +50%", now)
+        elif change > 0.20 and drawdown <= -0.12:
+            ledger.sell(mint, tick.price, "trailing peak exit", now)
+
+
+def maybe_enter(ledger: Ledger, scorer: MomentumScorer,
+                ticks: Sequence[Tick], progress: float, now: float) -> None:
+    """Open positions in best qualifying tokens, best first."""
+    gate, buy_gate = thresholds_for_progress(progress)
+    ranked = sorted(((scorer.score(t), t) for t in ticks),
+                    key=lambda p: p[0], reverse=True)
+    for score, tick in ranked:
+        if len(ledger.positions) >= MAX_POSITIONS:
             break
+        if score < gate or tick.buy_ratio < buy_gate or tick.liquidity < 5_000:
+            continue
+        if ledger.buy(tick, ledger.starting_capital * POSITION_FRACTION, now):
+            print(f"       score={score:.2f} buy={tick.buy_ratio:.2f} gate={gate:.2f}")
+
+
+def print_report(ledger: Ledger, prices: Dict[str, float], elapsed: float) -> None:
+    """Print end-of-session paper performance summary (fully realised)."""
+    final = ledger.equity(prices); pnl = final - ledger.starting_capital
+    pct = pnl / ledger.starting_capital * 100 if ledger.starting_capital else 0.0
+    wins = sum(1 for t in ledger.trades if t.pnl > 0)
+    print(f"\n=== Paper session report ===\nElapsed: {elapsed:,.1f}s  "
+          f"Start: ${ledger.starting_capital:,.2f}")
+    print(f"Final equity: ${final:,.2f}  P&L: ${pnl:+,.2f} ({pct:+.2f}%)")
+    print(f"Cash: ${ledger.cash:,.2f}  Open: {len(ledger.positions)}  "
+          f"Closed: {len(ledger.trades)} (wins {wins})")
+    for t in ledger.trades:
+        print(f"  {t.symbol:<10} {t.entry_price:.8f} -> {t.exit_price:.8f} "
+              f"pnl=${t.pnl:+,.2f} held={t.held_seconds:.0f}s [{t.reason}]")
+    print("Paper only: no real orders were placed.")
+
+
+def run(duration: float, capital: float, dry_run: bool) -> int:
+    """Run polling loop until the session window ends."""
+    ledger = Ledger(cash=capital, starting_capital=capital)
+    scorer, simulator = MomentumScorer(), Simulator()
+    started, deadline = time.monotonic(), time.monotonic() + max(1.0, duration)
+    last_prices: Dict[str, float] = {}
+    print(f"Paper bot: capital=${capital:,.2f} duration={duration:.0f}s "
+          f"source={'simulator' if dry_run else 'public API'}; "
+          f"stop {STOP_LOSS:.0%}, target {TAKE_PROFIT:+.0%}, max {MAX_POSITIONS}")
+    while time.monotonic() < deadline:
+        now = time.monotonic()
+        ticks = None if dry_run else fetch_public_ticks(now)
+        if ticks is None:
+            if not dry_run:
+                print("[warn] public API unavailable, using simulator")
+            ticks = simulator.snapshot(now)
+        scorer.update(ticks)
+        last_prices = {t.mint: t.price for t in ticks}
+        check_exits(ledger, ticks, now)
+        progress = min(1.0, (now - started) / max(1.0, duration))
+        maybe_enter(ledger, scorer, ticks, progress, now)
+        print(f"[tick] t={now - started:6.1f}s progress={progress:.0%} "
+              f"equity=${ledger.equity(last_prices):,.2f} "
+              f"cash=${ledger.cash:,.2f} open={len(ledger.positions)}")
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(POLL_SECONDS, remaining))
+    for mint in list(ledger.positions):
+        ledger.sell(mint, last_prices.get(mint, ledger.positions[mint].entry_price),
+                    "session end", time.monotonic())
+    print_report(ledger, last_prices, time.monotonic() - started)
+    return 0
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Parse --dry-run / --duration / --capital options."""
+    parser = argparse.ArgumentParser(
+        description="Pump.fun momentum bot (paper only, never real orders).")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="simulated data only; no network calls")
+    parser.add_argument("--duration", type=float, default=6 * 60 * 60,
+                        help="session seconds (default 21600 = 6 hours)")
+    parser.add_argument("--capital", type=float, default=1000.0,
+                        help="starting paper capital USD (default 1000)")
+    return parser.parse_args(argv)  # defaults: 6h session, $1000 paper
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Validate arguments and start the paper session."""
+    args = parse_args(argv)
+    if args.duration <= 0 or args.capital <= 0:
+        raise SystemExit("--duration and --capital must be positive")
+    return run(args.duration, args.capital, args.dry_run)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
